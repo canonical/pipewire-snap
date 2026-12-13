@@ -1,0 +1,6 @@
+# snapcraft build output
+*.snap
+
+# local build wrapper and logs
+go-build
+build.log
