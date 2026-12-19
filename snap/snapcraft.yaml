@@ -91,6 +91,7 @@ apps:
       - network
       - network-bind
       - system-observe
+      - upower-observe
 
   pipewire-pulse:
     command: usr/bin/pipewire-pulse
