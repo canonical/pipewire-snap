@@ -1,0 +1,709 @@
+From: Charles <charles05@canonical.com>
+Date: Tue, 25 Nov 2025 18:22:23 +0000
+Subject: m-snapd-permission-prompting: New module
+
+Add a new module as a PoC to mediate audio source linking to an
+external service. This module will always be enabled for Ubuntu. If
+permission prompting is not enabled (experimental.apparmor-prompting !
+= true), it will act as a no-op module.
+
+See: gitlab.freedesktop.org/pipewire/wireplumber/-/issues/876
+For more background / discussion.
+---
+ meson.build                                 |   1 +
+ modules/meson.build                         |  10 +
+ modules/module-snapd-permission-prompting.c | 626 ++++++++++++++++++++++++++++
+ src/config/wireplumber.conf                 |   7 +
+ 4 files changed, 644 insertions(+)
+ create mode 100644 modules/module-snapd-permission-prompting.c
+
+diff --git a/meson.build b/meson.build
+index 016d131..531f2b5 100644
+--- a/meson.build
++++ b/meson.build
+@@ -73,6 +73,7 @@ pipewire_dep = dependency('libpipewire-0.3', version: '>= 1.0.2')
+ mathlib = cc.find_library('m')
+ threads_dep = dependency('threads')
+ libintl_dep = dependency('intl')
++snapd_glib_dep = dependency('snapd-glib-2', version: '>= 1.72')
+ 
+ if build_modules
+   system_lua = get_option('system-lua')
+diff --git a/modules/meson.build b/modules/meson.build
+index 7308aa4..12c780f 100644
+--- a/modules/meson.build
++++ b/modules/meson.build
+@@ -98,6 +98,16 @@ shared_library(
+   dependencies : [wp_dep, pipewire_dep],
+ )
+ 
++shared_library(
++  'wireplumber-module-snapd-permission-prompting',
++  [
++    'module-snapd-permission-prompting.c',
++  ],
++  install : true,
++  install_dir : wireplumber_module_dir,
++  dependencies : [wp_dep, pipewire_dep, snapd_glib_dep],
++)
++
+ subdir('module-lua-scripting')
+ shared_library(
+   'wireplumber-module-lua-scripting',
+diff --git a/modules/module-snapd-permission-prompting.c b/modules/module-snapd-permission-prompting.c
+new file mode 100644
+index 0000000..ada380d
+--- /dev/null
++++ b/modules/module-snapd-permission-prompting.c
+@@ -0,0 +1,626 @@
++/* WirePlumber module to mediate permission requests for audio sources
++ * to snapd.
++ *
++ * Copyright © 2026 Canonical Ltd.
++ *
++ * SPDX-License-Identifier: MIT
++ */
++
++#include <wp/wp.h>
++#include <pipewire/pipewire.h>
++#include <pipewire/impl.h>
++
++/* TODO(charles) Thsese definitions are specific to the pulse module,
++   but they probably need to be globals when we support more than just
++   pulse clients. Taken from snap-policy.h */
++#define PW_KEY_SNAP_ID "pipewire.snap.id"
++#define PW_KEY_SNAP_RECORD_ALLOWED "pipewire.snap.audio.record"
++
++#include <snapd-glib/snapd-glib.h>
++#include <gio/gunixsocketaddress.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++WP_DEFINE_LOCAL_LOG_TOPIC ("m-snapd-permission-prompting")
++
++#define DUMMY_SOURCE_NAME "dummy_source"
++#define MAX_RETRIES 3
++#define RETRY_DELAY_SECONDS 2
++
++struct _WpAudioPermissionPrompting
++{
++  WpPlugin parent;
++
++  WpObjectManager *om_streams;
++  WpObjectManager *om_clients;
++  WpObjectManager *om_metadata;
++
++  WpMetadata *metadata;
++  struct pw_impl_module *loopback_module;
++
++  GHashTable *pending_clients;
++
++  /* In-flight snapd requests: key
++   * ("audio-record:<uid>:<pid>:<label>") -> GSList* of node_ids
++   * waiting for this result. */
++  GHashTable *pending_requests;
++
++  GSource *check_unblock_source;
++  SnapdClient *snapd_client;
++  gboolean prompting_available;
++};
++
++G_DECLARE_FINAL_TYPE (WpAudioPermissionPrompting, wp_audio_permission_prompting,
++    WP, AUDIO_PERMISSION_PROMPTING, WpPlugin)
++G_DEFINE_TYPE (WpAudioPermissionPrompting, wp_audio_permission_prompting,
++    WP_TYPE_PLUGIN)
++
++typedef struct {
++  WpAudioPermissionPrompting *self;
++  gchar *key;          /* dedup key, owned, "audio-record:<uid>:<pid>:<label>" */
++  guint retry_count;
++  /* params needed to re-issue on 503 retry */
++  gchar *interface;
++  guint uid;
++  GPid pid;
++  gchar *label;
++} PermissionRequestData;
++
++static void
++permission_request_data_free (PermissionRequestData *data)
++{
++  g_free (data->key);
++  g_free (data->interface);
++  g_free (data->label);
++  g_free (data);
++}
++
++static gboolean
++is_snapd_503_error (GError *error)
++{
++  if (g_error_matches (error, SNAPD_ERROR, SNAPD_ERROR_FAILED) &&
++      g_str_has_prefix (error->message, "status-code=503"))
++    return TRUE;
++  if (g_error_matches (error, SNAPD_ERROR, SNAPD_ERROR_CONNECTION_FAILED))
++    return TRUE;
++  return FALSE;
++}
++
++static void dispatch_request_for_key (WpAudioPermissionPrompting *self,
++    PermissionRequestData *data);
++
++static gboolean
++retry_permission_request (gpointer user_data)
++{
++  PermissionRequestData *data = user_data;
++  WpAudioPermissionPrompting *self = data->self;
++
++  if (!g_hash_table_contains (self->pending_requests, data->key)) {
++    /* Module was disabled while we were waiting, bail out. */
++    permission_request_data_free (data);
++    return G_SOURCE_REMOVE;
++  }
++
++  dispatch_request_for_key (self, data);
++  return G_SOURCE_REMOVE;
++}
++
++static void
++on_permission_request_complete (GObject *source_object, GAsyncResult *res, gpointer user_data)
++{
++  PermissionRequestData *data = user_data;
++  WpAudioPermissionPrompting *self = data->self;
++
++  GError *error = NULL;
++  gboolean allowed = snapd_client_ask_interface_request_finish (
++      self->snapd_client, res, &error);
++
++  if (error) {
++    if (is_snapd_503_error (error) && data->retry_count < MAX_RETRIES) {
++      data->retry_count++;
++      wp_warning_object (self, "snapd returned 503/connection-failed, "
++          "retrying in %d seconds (attempt %u/%u) for key '%s'",
++          RETRY_DELAY_SECONDS, data->retry_count, MAX_RETRIES, data->key);
++      g_error_free (error);
++
++      g_autoptr (WpCore) core = wp_object_get_core (WP_OBJECT (self));
++      GMainContext *ctx = wp_core_get_g_main_context (core);
++      GSource *source = g_timeout_source_new_seconds (RETRY_DELAY_SECONDS);
++      g_source_set_callback (source, retry_permission_request, data, NULL);
++      g_source_attach (source, ctx);
++      g_source_unref (source);
++      return;
++    }
++
++    /* Non-retryable error or max retries reached... Pass all pending streams through */
++    if (g_error_matches (error, SNAPD_ERROR, SNAPD_ERROR_NOT_FOUND)) {
++      wp_warning_object (self, "Permission request failed: snapd does not support "
++          "prompting for audio-record (404). Passing streams for key '%s' through.", data->key);
++    } else {
++      wp_warning_object (self, "Permission request failed (snapd error %d): %s. "
++          "Passing streams for key '%s' through.", error->code, error->message, data->key);
++    }
++
++    g_error_free (error);
++    allowed = TRUE;  /* pass through on error */
++  }
++
++  /* Apply outcome to all node_ids waiting on this key */
++  GSList *node_ids = g_hash_table_lookup (self->pending_requests, data->key);
++  for (GSList *l = node_ids; l; l = l->next) {
++    guint32 node_id = GPOINTER_TO_UINT (l->data);
++    if (allowed) {
++      wp_info_object (self, "Permission GRANTED for node ID %u! Restoring stream...", node_id);
++      if (self->metadata)
++        wp_metadata_set (self->metadata, node_id, "target.node", NULL, NULL);
++    } else {
++      wp_info_object (self, "Permission DENIED for node ID %u.", node_id);
++    }
++  }
++
++  g_hash_table_remove (self->pending_requests, data->key);
++  permission_request_data_free (data);
++}
++
++static void
++dispatch_request_for_key (WpAudioPermissionPrompting *self, PermissionRequestData *data)
++{
++  wp_info_object (self, "Sending snapd permission request for key '%s' (attempt %u/%u)",
++      data->key, data->retry_count + 1, MAX_RETRIES + 1);
++
++  /* snapd-glib attaches its GSource to whatever GMainContext is the
++   * thread-default at the time the request is created.  WirePlumber
++   * runs its own GMainContext, so we must push it as the
++   * thread-default around the async call, otherwise the read callback
++   * ends up on the wrong context and never fires. */
++  g_autoptr (WpCore) core = wp_object_get_core (WP_OBJECT (self));
++  GMainContext *ctx = wp_core_get_g_main_context (core);
++  g_main_context_push_thread_default (ctx);
++
++  snapd_client_ask_interface_request_async (
++      self->snapd_client,
++      data->interface,
++      data->pid,
++      NULL,
++      on_permission_request_complete,
++      data);
++
++  g_main_context_pop_thread_default (ctx);
++}
++
++static void
++dispatch_permission_request (WpAudioPermissionPrompting *self, guint32 node_id, const gchar *app_name,
++    GPid client_pid, guint app_uid, const gchar* snap_application_id)
++{
++  wp_info_object (self, "Dispatching permission request for node_id %u app '%s' (pid: %d)",
++      node_id, app_name ? app_name : "unknown", client_pid);
++
++  if (!self->snapd_client) {
++    wp_warning_object (self, "No snapd client available");
++    return;
++  }
++
++  gchar *key = g_strdup_printf ("audio-record:%u:%d:%s",
++      app_uid, client_pid, snap_application_id);
++
++  GSList *existing = g_hash_table_lookup (self->pending_requests, key);
++  if (existing != NULL) {
++    /* A request for this uid/pid/label is already in-flight. */
++    wp_info_object (self, "Coalescing node %u with existing in-flight request for key '%s'",
++        node_id, key);
++    GSList * G_GNUC_UNUSED updated = g_slist_append (existing, GUINT_TO_POINTER (node_id));
++    g_free (key);
++    return;
++  }
++
++  /* First request for this key: create list, insert into table, dispatch. */
++  GSList *node_ids = g_slist_append (NULL, GUINT_TO_POINTER (node_id));
++  g_hash_table_insert (self->pending_requests, g_strdup (key), node_ids);
++
++  PermissionRequestData *data = g_new0 (PermissionRequestData, 1);
++  data->self = self;
++  data->key = g_strdup (key);
++  data->retry_count = 0;
++  data->interface = g_strdup ("audio-record");
++  data->uid = app_uid;
++  data->pid = client_pid;
++  data->label = g_strdup (snap_application_id);
++
++  dispatch_request_for_key (self, data);
++  g_free (key);
++}
++
++static void
++check_and_redirect_stream (WpAudioPermissionPrompting *self, WpNode *stream_node)
++{
++  /* This is defensive, in theory this callback should never actually
++   * be firing if !self->prompting_available. */
++  if (G_UNLIKELY (!self->prompting_available))
++    return;
++
++  guint32 stream_node_id = wp_proxy_get_bound_id (WP_PROXY (stream_node));
++  g_autoptr (WpProperties) stream_node_properties = wp_pipewire_object_get_properties (
++      WP_PIPEWIRE_OBJECT (stream_node));
++
++  const gchar *app_name = wp_properties_get (stream_node_properties, PW_KEY_APP_NAME);
++  const gchar *client_id_str = wp_properties_get (stream_node_properties, PW_KEY_CLIENT_ID);
++  guint32 client_id = 0;
++  if (!client_id_str) {
++    wp_warning_object (self, "Stream node is missing a client ID. This should not happen");
++    return;
++  }
++  if (!spa_atou32(client_id_str, &client_id, 10)) {
++    wp_critical_object (self, "Could not decode the client ID (%s) of this stream as base 10", client_id_str);
++    return;
++  }
++
++  WpClient *client = g_hash_table_lookup (self->pending_clients, GUINT_TO_POINTER (client_id));
++  if (!client) {
++    wp_warning_object (self, "No client found for id %u", client_id);
++    return;
++  }
++
++  g_autoptr (WpProperties) client_properties = wp_pipewire_object_get_properties (WP_PIPEWIRE_OBJECT (client));
++  const gchar *client_pid_str = wp_properties_get (client_properties, PW_KEY_APP_PROCESS_ID);
++  GPid client_pid = 0;
++  gint client_pid_unchecked = 0;
++  if (client_pid_str) {
++    if (!spa_atoi32(client_pid_str, &client_pid_unchecked, 10)) {
++      wp_warning_object (self, "Could not decode the client process ID (%s) of this stream as base 10", client_pid_str);
++      return;
++    }
++    if (client_pid_unchecked < 0) {
++      wp_warning_object (self, "client PID is invalid (%s)", client_pid_str);
++      return;
++    }
++    client_pid = (GPid)client_pid_unchecked;
++  } else {
++    wp_warning_object (self, "Client is missing a process ID. This should not happen");
++    return;
++  }
++
++  const gchar *client_uid_str = wp_properties_get (client_properties, PW_KEY_SEC_UID);
++  guint client_uid = 0;
++  if (client_uid_str) {
++    if (!spa_atou32(client_uid_str, &client_uid, 10)) {
++      wp_warning_object (self, "Could not decode the client user ID (%s) of this stream as base 10", client_uid_str);
++      return;
++    }
++  } else {
++    wp_warning_object (self, "Missing client user ID. This should not happen");
++    return;
++  }
++
++  const gchar* snap_application_id = wp_properties_get (client_properties, PW_KEY_SNAP_ID);
++  if (!snap_application_id) {
++    wp_info_object (self, "Client %u is not a snap, letting stream %u pass through",
++        client_id, stream_node_id);
++    return;
++  }
++
++  const gchar *media_class = wp_properties_get (stream_node_properties, PW_KEY_MEDIA_CLASS);
++  if (!media_class || !g_str_has_prefix (media_class, "Stream/Input/Audio")) {
++    wp_info_object (self, "Not an audio capture stream: %u (class: %s). Ignoring.", stream_node_id,
++        media_class);
++    return;
++  }
++
++  if (!self->loopback_module || !self->metadata) {
++    wp_warning_object (self, "Missing loopback module or metadata, cannot redirect capture stream");
++    return;
++  }
++
++  wp_info_object (self, "Audio capture stream detected: %u (app: %s, client: %s)",
++      stream_node_id, app_name, client_id_str);
++
++  /* Redirect to the loopback source node by name while we ask for permission. */
++  wp_metadata_set (self->metadata, stream_node_id, "target.node", NULL, DUMMY_SOURCE_NAME);
++  wp_info_object (self, "Redirecting capture stream %u to dummy source", stream_node_id);
++
++  dispatch_permission_request (self,
++    stream_node_id, app_name, client_pid, client_uid, snap_application_id);
++}
++
++static void
++on_stream_added (WpObjectManager *om, WpNode *node, WpAudioPermissionPrompting *self)
++{
++  check_and_redirect_stream (self, node);
++}
++
++static void
++create_dummy_source (WpAudioPermissionPrompting *self)
++{
++  g_autoptr (WpCore) core = wp_object_get_core (WP_OBJECT (self));
++  struct pw_context *pw_context = wp_core_get_pw_context (core);
++
++  if (!pw_context) {
++    wp_warning_object (self, "No PipeWire context available for loopback module");
++    return;
++  }
++
++  /* Load the loopback module to create a virtual source that outputs silence.
++   * The capture side is a sink with no input (produces silence), and the
++   * playback side is exposed as a source for restricted clients to capture from. */
++  const char *loopback_args =
++      "{ "
++      "  node.description = \"Dummy Source for Restricted Clients\""
++      "  audio.rate = 48000"
++      "  audio.channels = 2"
++      "  audio.position = [ FL FR ]"
++      "  capture.props = {"
++      "    node.name = dummy_source_capture"
++      "    media.class = Audio/Sink"
++      "    audio.position = [ FL FR ]"
++      "    node.virtual = true"
++      "  } "
++      "  playback.props = {"
++      "    node.name = " DUMMY_SOURCE_NAME
++      "    media.class = Audio/Source"
++      "    audio.position = [ FL FR ]"
++      "    node.virtual = true"
++      "    wireplumber.is-fallback = true"
++      "  }"
++      "}";
++
++  wp_info_object (self, "Loading loopback module with args: %s", loopback_args);
++
++  self->loopback_module = pw_context_load_module (pw_context,
++      "libpipewire-module-loopback", loopback_args, NULL);
++
++  if (!self->loopback_module) {
++    wp_warning_object (self, "Failed to load loopback module");
++    return;
++  }
++
++  wp_info_object (self, "Loopback module loaded successfully");
++}
++
++static void
++on_client_added (WpObjectManager *om, WpClient *client, WpAudioPermissionPrompting *self)
++{
++  guint32 client_id = wp_proxy_get_bound_id (WP_PROXY (client));
++  g_autoptr (WpProperties) props = wp_pipewire_object_get_properties (
++      WP_PIPEWIRE_OBJECT (client));
++#if 0
++ {
++  const gchar *client_name = wp_properties_get (props, PW_KEY_APP_NAME);
++  wp_warning_object (self, "Client properties:");
++  g_autoptr (WpIterator) it = NULL;
++  g_auto (GValue) item = G_VALUE_INIT;
++  for (it = wp_properties_new_iterator (props);
++        wp_iterator_next (it, &item);
++        g_value_unset (&item)) {
++      WpPropertiesItem *pi = g_value_get_boxed (&item);
++      const gchar *key = wp_properties_item_get_key (pi);
++      const gchar *val = wp_properties_item_get_value (pi);
++      wp_warning_object (self, "\t%s: %s", key, val);
++    }
++  }
++  wp_info_object (self, "Client added: %u (%s)",
++      client_id, client_name ? client_name : "unknown");
++#endif
++
++  g_hash_table_insert (self->pending_clients, GUINT_TO_POINTER (client_id),
++      g_object_ref (client));
++}
++
++static void
++on_client_removed (WpObjectManager *om, WpClient *client, WpAudioPermissionPrompting *self)
++{
++  guint32 client_id = wp_proxy_get_bound_id (WP_PROXY (client));
++  wp_debug_object (self, "Removed pending client %u", client_id);
++
++  if (g_hash_table_remove (self->pending_clients, GUINT_TO_POINTER (client_id))) {
++    wp_debug_object (self, "Removed client %u", client_id);
++  }
++}
++
++static void
++on_metadata_added (WpObjectManager *om, WpMetadata *metadata, WpAudioPermissionPrompting *self)
++{
++  wp_debug_object (self, "Default metadata object added");
++
++  if (self->metadata)
++    g_object_unref (self->metadata);
++
++  self->metadata = g_object_ref (metadata);
++
++  /* Re-scan existing streams now that we have metadata */
++  if (self->om_streams) {
++    g_autoptr (WpIterator) it = wp_object_manager_new_iterator (self->om_streams);
++    GValue val = G_VALUE_INIT;
++    for (; wp_iterator_next (it, &val); g_value_unset (&val)) {
++      WpNode *node = g_value_get_object (&val);
++      check_and_redirect_stream (self, node);
++    }
++  }
++}
++
++/* NOTE(charles): This pig's ear would not be needed if snapd-glib
++ * offered an API for apparmor prompting, but its system-info endpoint
++ * doesn't expose it yet and there was not enough time to add it. */
++static gboolean
++check_apparmor_prompting_available (WpAudioPermissionPrompting *self)
++{
++  const gchar *request = "GET /v2/system-info HTTP/1.0\r\nHost: localhost\r\n\r\n";
++
++  g_autoptr (GError) error = NULL;
++  g_autoptr (GSocket) sock = g_socket_new (G_SOCKET_FAMILY_UNIX,
++      G_SOCKET_TYPE_STREAM, G_SOCKET_PROTOCOL_DEFAULT, &error);
++  if (!sock) {
++    wp_warning_object (self, "Failed to create snapd socket: %s", error->message);
++    return FALSE;
++  }
++
++  g_autoptr (GSocketAddress) addr =
++      g_unix_socket_address_new ("/run/snapd.socket");
++  if (!g_socket_connect (sock, addr, NULL, &error)) {
++    wp_warning_object (self, "Failed to connect to snapd: %s", error->message);
++    return FALSE;
++  }
++
++  if (g_socket_send (sock, request, strlen (request), NULL, &error) < 0) {
++    wp_warning_object (self, "Failed to send system-info request: %s", error->message);
++    return FALSE;
++  }
++
++  g_autoptr (GString) response = g_string_new (NULL);
++  gchar buf[4096];
++  gssize n;
++  while ((n = g_socket_receive (sock, buf, sizeof (buf), NULL, NULL)) > 0)
++    g_string_append_len (response, buf, n);
++
++  const gchar *body = strstr (response->str, "\r\n\r\n");
++  if (!body) {
++    wp_warning_object (self, "Malformed HTTP response from snapd system-info");
++    return FALSE;
++  }
++  body += 4;
++
++  g_autoptr (WpSpaJson) root = wp_spa_json_new_from_string (body);
++  g_autoptr (WpSpaJson) result_json = NULL;
++  if (!wp_spa_json_object_get (root, "result", "J", &result_json, NULL)) {
++    wp_warning_object (self, "snapd system-info response missing 'result'");
++    return FALSE;
++  }
++
++  g_autoptr (WpSpaJson) features_json = NULL;
++  g_autoptr (WpSpaJson) prompting_json = NULL;
++  if (!wp_spa_json_object_get (result_json, "features", "J", &features_json, NULL) ||
++      !wp_spa_json_object_get (features_json, "apparmor-prompting", "J", &prompting_json, NULL))
++    return FALSE;
++
++  gboolean supported = FALSE, enabled = FALSE;
++  wp_spa_json_object_get (prompting_json, "supported", "b", &supported, NULL);
++  wp_spa_json_object_get (prompting_json, "enabled", "b", &enabled, NULL);
++
++  wp_info_object (self, "apparmor-prompting: supported=%s enabled=%s",
++      supported ? "true" : "false", enabled ? "true" : "false");
++
++  return supported && enabled;
++}
++
++static void
++wp_audio_permission_prompting_init (WpAudioPermissionPrompting * self)
++{
++  self->pending_clients = g_hash_table_new_full (g_direct_hash, g_direct_equal,
++      NULL, g_object_unref);
++
++  self->pending_requests = g_hash_table_new_full (g_str_hash, g_str_equal,
++      g_free, (GDestroyNotify) g_slist_free);
++
++  self->snapd_client = snapd_client_new ();
++  self->prompting_available = check_apparmor_prompting_available(self);
++}
++
++static void
++wp_audio_permission_prompting_enable (WpPlugin * plugin, WpTransition * transition)
++{
++  WpAudioPermissionPrompting *self = WP_AUDIO_PERMISSION_PROMPTING (plugin);
++  g_autoptr (WpCore) core = wp_object_get_core (WP_OBJECT (plugin));
++
++  wp_info_object (self, "Enabling permission prompting module");
++
++  if (!self->prompting_available) {
++    wp_info_object (self, "apparmor prompting not supported or not enabled; "
++        "all streams will pass through");
++    wp_object_update_features (WP_OBJECT (self), WP_PLUGIN_FEATURE_ENABLED, 0);
++    return;
++  }
++
++  self->om_clients = wp_object_manager_new ();
++  wp_object_manager_add_interest (self->om_clients, WP_TYPE_CLIENT, NULL);
++  wp_object_manager_request_object_features (self->om_clients, WP_TYPE_CLIENT,
++      WP_OBJECT_FEATURES_ALL);
++  g_signal_connect_object (self->om_clients, "object-added",
++      G_CALLBACK (on_client_added), self, 0);
++  g_signal_connect_object (self->om_clients, "object-removed",
++      G_CALLBACK (on_client_removed), self, 0);
++  wp_core_install_object_manager (core, self->om_clients);
++
++  self->om_metadata = wp_object_manager_new ();
++  wp_object_manager_add_interest (self->om_metadata, WP_TYPE_METADATA,
++      WP_CONSTRAINT_TYPE_PW_GLOBAL_PROPERTY, "metadata.name", "=s", "default",
++      NULL);
++  wp_object_manager_request_object_features (self->om_metadata, WP_TYPE_METADATA,
++      WP_OBJECT_FEATURES_ALL);
++  g_signal_connect_object (self->om_metadata, "object-added",
++      G_CALLBACK (on_metadata_added), self, 0);
++  wp_core_install_object_manager (core, self->om_metadata);
++
++  self->om_streams = wp_object_manager_new ();
++  wp_object_manager_add_interest (self->om_streams, WP_TYPE_NODE,
++      WP_CONSTRAINT_TYPE_PW_PROPERTY, PW_KEY_MEDIA_CLASS, "#s", "Stream/*",
++      NULL);
++  wp_object_manager_request_object_features (self->om_streams, WP_TYPE_NODE,
++      WP_OBJECT_FEATURES_ALL);
++  g_signal_connect_object (self->om_streams, "object-added",
++      G_CALLBACK (on_stream_added), self, 0);
++  wp_core_install_object_manager (core, self->om_streams);
++
++  create_dummy_source (self);
++
++  wp_object_update_features (WP_OBJECT (self), WP_PLUGIN_FEATURE_ENABLED, 0);
++}
++
++static void
++wp_audio_permission_prompting_disable (WpPlugin * plugin)
++{
++  WpAudioPermissionPrompting *self = WP_AUDIO_PERMISSION_PROMPTING (plugin);
++
++  wp_info_object (self, "Disabling permission prompting module");
++
++  if (self->check_unblock_source) {
++    g_source_destroy (self->check_unblock_source);
++    g_source_unref (self->check_unblock_source);
++    self->check_unblock_source = NULL;
++  }
++
++  if (self->loopback_module) {
++    pw_impl_module_destroy (self->loopback_module);
++    self->loopback_module = NULL;
++  }
++
++  /* Clear pending requests so in-flight callbacks and retry timers bail out */
++  g_hash_table_remove_all (self->pending_requests);
++
++  g_clear_object (&self->om_streams);
++  g_clear_object (&self->om_clients);
++  g_clear_object (&self->om_metadata);
++  g_clear_object (&self->metadata);
++  g_hash_table_remove_all (self->pending_clients);
++}
++
++static void
++wp_audio_permission_prompting_finalize (GObject * object)
++{
++  WpAudioPermissionPrompting *self = WP_AUDIO_PERMISSION_PROMPTING (object);
++
++  wp_info_object (self, "Finalizing permission prompting module");
++
++  g_clear_object (&self->snapd_client);
++  g_clear_pointer (&self->pending_clients, g_hash_table_unref);
++  g_clear_pointer (&self->pending_requests, g_hash_table_unref);
++  G_OBJECT_CLASS (wp_audio_permission_prompting_parent_class)->finalize (object);
++}
++
++static void
++wp_audio_permission_prompting_class_init (WpAudioPermissionPromptingClass * klass)
++{
++  GObjectClass *object_class = (GObjectClass *) klass;
++  WpPluginClass *plugin_class = (WpPluginClass *) klass;
++
++  object_class->finalize = wp_audio_permission_prompting_finalize;
++
++  plugin_class->enable = wp_audio_permission_prompting_enable;
++  plugin_class->disable = wp_audio_permission_prompting_disable;
++}
++
++WP_PLUGIN_EXPORT GObject *
++wireplumber__module_init (WpCore * core, WpSpaJson * args, GError ** error)
++{
++  return g_object_new (wp_audio_permission_prompting_get_type (),
++      "name", "snapd-permission-prompting",
++      "core", core,
++      NULL);
++}
+diff --git a/src/config/wireplumber.conf b/src/config/wireplumber.conf
+index ee1aa1d..f5a51bf 100644
+--- a/src/config/wireplumber.conf
++++ b/src/config/wireplumber.conf
+@@ -130,6 +130,7 @@ wireplumber.profiles = {
+     support.settings = required
+     support.log-settings = required
+     support.session-services = required
++    support.snapd-permission-prompting = required
+   }
+ 
+   # Disable features that are meant only for user sessions
+@@ -376,6 +377,12 @@ wireplumber.components = [
+     requires = [ support.dbus ]
+   }
+ 
++  {
++    name = libwireplumber-module-snapd-permission-prompting, type = module
++    provides = support.snapd-permission-prompting
++    requires = [ pw.node-factory.adapter, support.export-core ]
++  }
++
+   ## Device monitors' optional features
+   {
+     type = virtual, provides = monitor.alsa.reserve-device,

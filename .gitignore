@@ -4,3 +4,6 @@
 # local build wrapper and logs
 go-build
 build.log
+
+# resolved upstream manifest lockfile and patches, copied in at build time
+upstream/

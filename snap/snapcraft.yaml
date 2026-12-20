@@ -234,19 +234,283 @@ plugs:
 parts:
   pipewire:
     plugin: nil
+    build-packages:
+      - git
+      - python3
+      - meson
+      - ninja-build
+      - pkgconf
+      - gettext
+      - libasound2-dev
+      - libavahi-client-dev
+      - libapparmor-dev
+      - libbluetooth-dev
+      - libcanberra-dev
+      - libdbus-1-dev
+      - libebur128-dev
+      - libfdk-aac-dev
+      - libfftw3-dev
+      - libfreeaptx-dev
+      - libglib2.0-dev
+      - liblc3-dev
+      - libldacbt-abr-dev
+      - libldacbt-enc-dev
+      - libmysofa-dev
+      - libncurses-dev
+      - libopus-dev
+      - libpulse-dev
+      - libreadline-dev
+      - libsbc-dev
+      - libsnapd-glib-dev
+      - libsndfile1-dev
+      - libssl-dev
+      - libsystemd-dev
+      - libudev-dev
+      - libusb-1.0-0-dev
+      - libwebrtc-audio-processing-dev
+      - libxfixes-dev
+      - modemmanager-dev
+      - systemd-dev
     stage-packages:
-      # Same archive build as the desktop content snap ships: the daemons
-      # must not be a version downgrade relative to the desktop stack.
-      - pipewire-bin
-      - pipewire-pulse
-      - wireplumber
-      - libspa-0.2-bluetooth
+      # alsa-ucm-conf is still staged from the Resolute archive: its Ubuntu
+      # device patches are not all upstream yet.
       - alsa-ucm-conf
+      # Runtime libraries previously pulled in by pipewire-bin,
+      # pipewire-pulse, wireplumber and libspa-0.2-bluetooth.
+      - libapparmor1
+      - libasound2t64
+      - libavahi-client3
+      - libbluetooth3
+      - libcanberra0
+      - libdbus-1-3
+      - libebur128-1
+      - libfdk-aac2
+      - libfftw3-single3
+      - libfreeaptx0
+      - libglib2.0-0t64
+      - liblc3-1
+      - libldacbt-abr2
+      - libldacbt-enc2
+      - liblua5.4-0
+      - libmysofa1
+      - libncursesw6
+      - libopus0
+      - libpulse0
+      - libreadline8t64
+      - libsbc1
+      - libsnapd-glib-2-1
+      - libsndfile1
+      - libssl3t64
+      - libtinfo6
+      - libusb-1.0-0
+      - libwebrtc-audio-processing-1-3
     override-build: |
-      craftctl default
-      deb_dir="/root/parts/pipewire/stage_packages"
-      craftctl set version="$(dpkg-deb -f "$deb_dir"/pipewire-bin_*.deb Version)"
+      cd "${CRAFT_PART_BUILD}"
+
+      lock="${CRAFT_PROJECT_DIR}/upstream/gnome-build-meta.lock.json"
+      module="pipewire"
+      eval "$(python3 - "${lock}" "${module}" <<'PY'
+      import json, shlex, sys
+      m = json.load(open(sys.argv[1]))["modules"][sys.argv[2]]
+      for key in ("repo_url", "commit", "version"):
+          print(f"{key}={shlex.quote(str(m[key]))}")
+      patches = m.get("patches", [])
+      print("manifest_patches=(" + " ".join(shlex.quote(p) for p in patches) + ")")
+      PY
+      )"
+
+      craftctl set version="${version}"
+
+      src="${CRAFT_PART_BUILD}/src"
+      rm -rf "${src}"
+      git init -q "${src}"
+      git -C "${src}" remote add origin "${repo_url}"
+      git -C "${src}" fetch --depth=1 origin "${commit}"
+      git -C "${src}" checkout --detach -q FETCH_HEAD
+
+      if (( ${#manifest_patches[@]} > 0 )); then
+        for patch_file in "${manifest_patches[@]}"; do
+          git -C "${src}" apply --verbose \
+            "${CRAFT_PROJECT_DIR}/upstream/${patch_file}"
+        done
+      fi
+
+      meson setup "${CRAFT_PART_BUILD}/build" "${src}" \
+        --prefix=/usr \
+        --sysconfdir=/etc \
+        --libdir="lib/${CRAFT_ARCH_TRIPLET_BUILD_FOR}" \
+        --libexecdir=libexec \
+        --buildtype=release \
+        -Dsession-managers= \
+        -Dsnap=enabled \
+        -Ddocs=disabled \
+        -Dman=disabled \
+        -Dtests=disabled \
+        -Dinstalled_tests=disabled \
+        -Dexamples=disabled \
+        -Dbluez5-codec-aptx=enabled \
+        -Dbluez5-codec-aac=enabled \
+        -Dbluez5-codec-lc3=enabled \
+        -Dbluez5-codec-lc3plus=disabled \
+        -Dbluez5-codec-ldac=enabled \
+        -Dbluez5-codec-ldac-dec=disabled \
+        -Dbluez5-codec-opus=enabled \
+        -Dbluez5-backend-native-mm=enabled \
+        -Dbluez5-plc-spandsp=disabled \
+        -Dlibcamera=disabled \
+        -Droc=disabled \
+        -Donnxruntime=disabled \
+        -Dffmpeg=disabled \
+        -Dpw-cat-ffmpeg=disabled \
+        -Dvulkan=disabled \
+        -Dlv2=disabled \
+        -Dlibffado=disabled \
+        -Dsdl2=disabled \
+        -Djack=disabled \
+        -Dgstreamer=disabled \
+        -Dgstreamer-device-provider=disabled \
+        -Dfftw=enabled \
+        -Dlibmysofa=enabled \
+        -Debur128=enabled \
+        -Dlibcanberra=enabled \
+        -Dgsettings=enabled \
+        -Dgsettings-pulse-schema=enabled \
+        -Dtest=enabled \
+        -Dudevrulesdir=/usr/lib/udev/rules.d \
+        -Dsystemd-system-service=disabled \
+        -Dsystemd-user-service=enabled
+
+      meson compile -C "${CRAFT_PART_BUILD}/build"
+      meson install -C "${CRAFT_PART_BUILD}/build" \
+        --destdir "${CRAFT_PART_INSTALL}"
+
+      # The /etc/alsa bind layout needs the directory in the snap; upstream
+      # installs its ALSA config under /usr/share/alsa/alsa.conf.d.
+      mkdir -p "${CRAFT_PART_INSTALL}/etc/alsa"
+
+      # Keep headers and pkgconfig in the part install: the wireplumber
+      # part builds against them from the staging area. They are excluded
+      # from the final snap by the prime filter below.
+      rm -rf \
+        "${CRAFT_PART_INSTALL}/usr/share/aclocal" \
+        "${CRAFT_PART_INSTALL}/usr/share/doc" \
+        "${CRAFT_PART_INSTALL}/usr/share/man" \
+        "${CRAFT_PART_INSTALL}/usr/share/installed-tests"
     stage:
       - -usr/share/doc
       - -usr/share/man
       - -usr/share/lintian
+    prime:
+      - -usr/include
+      - -usr/lib/*/pkgconfig
+      - -usr/share/pkgconfig
+      - -usr/share/aclocal
+      - -usr/share/doc
+      - -usr/share/man
+      - -usr/share/installed-tests
+
+  wireplumber:
+    after:
+      - pipewire
+    plugin: nil
+    build-packages:
+      - git
+      - python3
+      - meson
+      - ninja-build
+      - pkgconf
+      - gettext
+      - libglib2.0-dev
+      - liblua5.4-dev
+      - libsnapd-glib-dev
+      - libsystemd-dev
+      - systemd-dev
+    override-build: |
+      cd "${CRAFT_PART_BUILD}"
+
+      lock="${CRAFT_PROJECT_DIR}/upstream/gnome-build-meta.lock.json"
+      module="wireplumber"
+      eval "$(python3 - "${lock}" "${module}" <<'PY'
+      import json, shlex, sys
+      m = json.load(open(sys.argv[1]))["modules"][sys.argv[2]]
+      for key in ("repo_url", "commit", "version"):
+          print(f"{key}={shlex.quote(str(m[key]))}")
+      patches = m.get("patches", [])
+      print("manifest_patches=(" + " ".join(shlex.quote(p) for p in patches) + ")")
+      PY
+      )"
+
+      src="${CRAFT_PART_BUILD}/src"
+      rm -rf "${src}"
+      git init -q "${src}"
+      git -C "${src}" remote add origin "${repo_url}"
+      git -C "${src}" fetch --depth=1 origin "${commit}"
+      git -C "${src}" checkout --detach -q FETCH_HEAD
+
+      if (( ${#manifest_patches[@]} > 0 )); then
+        for patch_file in "${manifest_patches[@]}"; do
+          git -C "${src}" apply --verbose \
+            "${CRAFT_PROJECT_DIR}/upstream/${patch_file}"
+        done
+      fi
+
+      # Ubuntu's snapd audio permission-prompting module is not upstream;
+      # keep it so snapd prompting works when enabled.
+      git -C "${src}" apply --verbose \
+        "${CRAFT_PROJECT_DIR}/patches/0002-m-snapd-permission-prompting-New-module.patch"
+
+      # Point pkg-config at the pipewire built in the previous part. The
+      # installed .pc files carry the final /usr prefix; rewrite copies to
+      # the staging prefix so headers and libraries resolve from there.
+      pc_dir="${CRAFT_PART_BUILD}/stage-pc"
+      mkdir -p "${pc_dir}"
+      stage_pc="${CRAFT_STAGE}/usr/lib/${CRAFT_ARCH_TRIPLET_BUILD_FOR}/pkgconfig"
+      for pc in "${stage_pc}"/*.pc; do
+        [ -e "${pc}" ] || continue
+        sed \
+          -e "s|^prefix=.*|prefix=${CRAFT_STAGE}/usr|" \
+          -e "s|^exec_prefix=.*|exec_prefix=${CRAFT_STAGE}/usr|" \
+          -e "s|^libdir=.*|libdir=${CRAFT_STAGE}/usr/lib/${CRAFT_ARCH_TRIPLET_BUILD_FOR}|" \
+          -e "s|^includedir=.*|includedir=${CRAFT_STAGE}/usr/include|" \
+          "${pc}" > "${pc_dir}/$(basename "${pc}")"
+      done
+      export PKG_CONFIG_PATH="${pc_dir}:${PKG_CONFIG_PATH:-}"
+      export LD_LIBRARY_PATH="${CRAFT_STAGE}/usr/lib/${CRAFT_ARCH_TRIPLET_BUILD_FOR}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+
+      meson setup "${CRAFT_PART_BUILD}/build" "${src}" \
+        --prefix=/usr \
+        --sysconfdir=/etc \
+        --libdir="lib/${CRAFT_ARCH_TRIPLET_BUILD_FOR}" \
+        --libexecdir=libexec \
+        --buildtype=release \
+        -Dmodules=true \
+        -Ddaemon=true \
+        -Dtools=true \
+        -Dsystem-lua=true \
+        -Dsystemd=enabled \
+        -Dsystemd-system-service=false \
+        -Dsystemd-user-service=true \
+        -Delogind=disabled \
+        -Dtests=false \
+        -Ddbus-tests=false \
+        -Ddoc=disabled \
+        -Dintrospection=disabled
+
+      meson compile -C "${CRAFT_PART_BUILD}/build"
+      meson install -C "${CRAFT_PART_BUILD}/build" \
+        --destdir "${CRAFT_PART_INSTALL}"
+
+      rm -rf \
+        "${CRAFT_PART_INSTALL}/usr/include" \
+        "${CRAFT_PART_INSTALL}/usr/lib/${CRAFT_ARCH_TRIPLET_BUILD_FOR}/pkgconfig" \
+        "${CRAFT_PART_INSTALL}/usr/share/pkgconfig" \
+        "${CRAFT_PART_INSTALL}/usr/share/doc" \
+        "${CRAFT_PART_INSTALL}/usr/share/man" \
+        "${CRAFT_PART_INSTALL}/usr/share/gir-1.0"
+    prime:
+      - -usr/include
+      - -usr/lib/*/pkgconfig
+      - -usr/share/pkgconfig
+      - -usr/share/doc
+      - -usr/share/man
+      - -usr/share/gir-1.0
